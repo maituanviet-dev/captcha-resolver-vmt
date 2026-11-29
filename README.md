@@ -1,6 +1,6 @@
 # captcha-resolver-vmt
 
-Internal reCAPTCHA v3 test API with a server-side domain allowlist. It validates the Google anchor URL and decoded `co` origin against `ALLOWED_DOMAINS` before invoking PyPasser. It does not submit tokens to a website.
+Internal reCAPTCHA v3 test API. It validates the Google anchor URL and decoded `co` origin before invoking PyPasser. It does not submit tokens to a website.
 
 ## Local setup
 
@@ -10,7 +10,6 @@ source .venv/bin/activate
 pip install -e '.[dev]'
 cp .env.example .env
 export RESOLVER_API_KEY="$(openssl rand -hex 32)"
-export ALLOWED_DOMAINS="justonestudio.com"
 uvicorn app:app --host 127.0.0.1 --port 8000
 ```
 
@@ -32,9 +31,7 @@ Response:
 ## Guardrails
 
 - Only Google HTTPS anchor endpoints are accepted.
-- The decoded `co` must match a domain in `ALLOWED_DOMAINS` or one of its real subdomains, HTTPS/443.
-- Multiple domains are comma-separated, for example `justonestudio.com,example.com`.
-- `ALLOWED_DOMAINS` accepts bare hostnames only—no scheme, port, path, or wildcard.
+- The decoded `co` must be an HTTPS origin using port 443 or the default port.
 - Bearer API key is mandatory.
 - Default rate limit: 10 requests/minute per caller.
 - Error responses do not echo the anchor URL or upstream body.
@@ -46,7 +43,6 @@ Response:
 docker build -t captcha-resolver-vmt .
 docker run --rm -p 8000:8000 \
   -e RESOLVER_API_KEY='replace-me' \
-  -e ALLOWED_DOMAINS='justonestudio.com' \
   captcha-resolver-vmt
 ```
 

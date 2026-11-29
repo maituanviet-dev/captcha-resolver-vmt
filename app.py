@@ -1,7 +1,6 @@
-"""Internal, allowlist-locked reCAPTCHA v3 test API.
+"""Internal reCAPTCHA v3 test API.
 
-Allowed origin domains are configured through the ALLOWED_DOMAINS environment
-variable. The service never submits returned tokens to a target website.
+The service never submits returned tokens to a target website.
 """
 
 from __future__ import annotations
@@ -20,22 +19,7 @@ from fastapi import Depends, FastAPI, Header, HTTPException, Request, status
 from pydantic import BaseModel, Field
 from pypasser.captcha import recaptcha
 
-def _load_allowed_domains() -> tuple[str, ...]:
-    raw = os.getenv("ALLOWED_DOMAINS", "")
-    domains = tuple(
-        dict.fromkeys(
-            domain.strip().lower().rstrip(".")
-            for domain in raw.split(",")
-            if domain.strip()
-        )
-    )
-    for domain in domains:
-        if ":" in domain or "/" in domain or domain.startswith("."):
-            raise RuntimeError("ALLOWED_DOMAINS must contain bare hostnames separated by commas")
-    return domains
 
-
-ALLOWED_DOMAINS = _load_allowed_domains()
 GOOGLE_HOSTS = {"google.com", "www.google.com", "recaptcha.google.com"}
 ANCHOR_PATHS = {"/recaptcha/api2/anchor", "/recaptcha/enterprise/anchor"}
 MAX_URL_LENGTH = 8192
@@ -88,19 +72,12 @@ def validate_anchor_url(anchor_url: str) -> str:
     origin = _decode_origin(query["co"][0])
     origin_url = urlparse(origin)
     origin_host = (origin_url.hostname or "").lower().rstrip(".")
-    if origin_url.scheme != "https" or origin_url.username or origin_url.password:
+    if origin_url.scheme != "https" or not origin_host or origin_url.username or origin_url.password:
         raise ValueError("The authorized origin must use HTTPS")
     if origin_url.path not in ("", "/") or origin_url.query or origin_url.fragment:
         raise ValueError("co must encode an origin, not a full URL")
     if origin_url.port not in (None, 443):
         raise ValueError("Only HTTPS port 443 is allowed")
-    if not ALLOWED_DOMAINS:
-        raise ValueError("Server domain allowlist is not configured")
-    if not any(
-        origin_host == domain or origin_host.endswith("." + domain)
-        for domain in ALLOWED_DOMAINS
-    ):
-        raise ValueError("Origin is not authorized by the server domain allowlist")
     return origin
 
 
@@ -132,8 +109,7 @@ async def authenticate(
 @app.get("/health")
 async def health() -> dict[str, object]:
     return {
-        "status": "ok" if API_KEY and ALLOWED_DOMAINS else "misconfigured",
-        "allowed_domains": list(ALLOWED_DOMAINS),
+        "status": "ok" if API_KEY else "misconfigured",
     }
 
 

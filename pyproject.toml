@@ -1,7 +1,7 @@
 [project]
 name = "captcha-resolver-vmt"
 version = "0.1.0"
-description = "Domain-locked internal reCAPTCHA v3 test API for justonestudio.com"
+description = "Internal reCAPTCHA v3 test API"
 requires-python = ">=3.9,<3.13"
 dependencies = [
   "fastapi>=0.115,<1",
