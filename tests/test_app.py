@@ -3,6 +3,7 @@ import importlib
 import os
 
 os.environ["RESOLVER_API_KEY"] = "test-secret"
+os.environ["ALLOWED_DOMAINS"] = "justonestudio.com, example.test"
 import app as app_module
 importlib.reload(app_module)
 
@@ -21,7 +22,9 @@ def anchor(origin: str, host: str = "www.google.com") -> str:
 
 
 def test_health():
-    assert client.get("/health").json()["allowed_domain"] == "justonestudio.com"
+    body = client.get("/health").json()
+    assert body["status"] == "ok"
+    assert body["allowed_domains"] == ["justonestudio.com", "example.test"]
 
 
 def test_requires_api_key():
@@ -37,6 +40,7 @@ def test_rejects_other_domain_before_solver():
 def test_accepts_exact_domain_and_subdomain():
     assert app_module.validate_anchor_url(anchor("https://justonestudio.com:443")) == "https://justonestudio.com:443"
     assert app_module.validate_anchor_url(anchor("https://staging.justonestudio.com:443")) == "https://staging.justonestudio.com:443"
+    assert app_module.validate_anchor_url(anchor("https://api.example.test:443")) == "https://api.example.test:443"
 
 
 def test_rejects_domain_suffix_trick():
