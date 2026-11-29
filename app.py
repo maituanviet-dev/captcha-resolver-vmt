@@ -23,7 +23,7 @@ from pypasser.captcha import recaptcha
 GOOGLE_HOSTS = {"google.com", "www.google.com", "recaptcha.google.com"}
 ANCHOR_PATHS = {"/recaptcha/api2/anchor", "/recaptcha/enterprise/anchor"}
 MAX_URL_LENGTH = 8192
-RATE_LIMIT = int(os.getenv("RATE_LIMIT_PER_MINUTE", "10"))
+RATE_LIMIT = int(os.getenv("RATE_LIMIT_PER_MINUTE", "60"))
 API_KEY = os.getenv("RESOLVER_API_KEY", "")
 
 app = FastAPI(

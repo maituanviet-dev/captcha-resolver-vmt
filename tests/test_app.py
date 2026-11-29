@@ -30,6 +30,17 @@ def test_requires_api_key():
     assert client.post("/v1/resolve", json={"anchor_url": anchor("https://justonestudio.com:443")}).status_code == 401
 
 
+def test_rate_limit_allows_60_requests_per_minute(monkeypatch):
+    monkeypatch.setattr(app_module, "RATE_LIMIT", 60)
+    monkeypatch.setattr(app_module, "_requests", app_module.defaultdict(app_module.deque))
+    monkeypatch.setattr(app_module.recaptcha.v3, "solve", lambda **kwargs: type("Result", (), {"is_solved": True, "response_token": "test-token"})())
+    payload = {"anchor_url": anchor("https://example.test")}
+
+    for _ in range(60):
+        assert client.post("/v1/resolve", headers=AUTH, json=payload).status_code == 200
+    assert client.post("/v1/resolve", headers=AUTH, json=payload).status_code == 429
+
+
 def test_accepts_other_domain(monkeypatch):
     class Result:
         is_solved = True

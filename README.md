@@ -33,7 +33,7 @@ Response:
 - Only Google HTTPS anchor endpoints are accepted.
 - The decoded `co` must be an HTTPS origin using port 443 or the default port.
 - Bearer API key is mandatory.
-- Default rate limit: 10 requests/minute per caller.
+- Default rate limit: 60 requests/minute per caller.
 - Error responses do not echo the anchor URL or upstream body.
 - Use only on infrastructure you own or are explicitly authorized to test.
 
