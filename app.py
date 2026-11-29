@@ -24,7 +24,7 @@ GOOGLE_HOSTS = {"google.com", "www.google.com", "recaptcha.google.com"}
 ANCHOR_PATHS = {"/recaptcha/api2/anchor", "/recaptcha/enterprise/anchor"}
 MAX_URL_LENGTH = 8192
 RATE_LIMIT = int(os.getenv("RATE_LIMIT_PER_MINUTE", "60"))
-API_KEY = os.getenv("RESOLVER_API_KEY", "")
+API_KEY = "1da97dbf2c104a6c4031be29a9ab90cb9518738ce8bdad5d5567474d6fadab18"
 
 app = FastAPI(
     title="Captcha Resolver VMT",

@@ -10,7 +10,7 @@ importlib.reload(app_module)
 from fastapi.testclient import TestClient
 
 client = TestClient(app_module.app)
-AUTH = {"Authorization": "Bearer test-secret"}
+AUTH = {"Authorization": f"Bearer {app_module.API_KEY}"}
 
 
 def enc(origin: str) -> str:
@@ -28,6 +28,7 @@ def test_health():
 
 def test_requires_api_key():
     assert client.post("/v1/resolve", json={"anchor_url": anchor("https://justonestudio.com:443")}).status_code == 401
+    assert client.post("/v1/resolve", headers={"Authorization": "Bearer test-secret"}, json={"anchor_url": anchor("https://justonestudio.com:443")}).status_code == 401
 
 
 def test_rate_limit_allows_60_requests_per_minute(monkeypatch):
