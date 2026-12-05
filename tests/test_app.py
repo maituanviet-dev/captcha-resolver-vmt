@@ -78,3 +78,54 @@ def test_returns_mocked_token(monkeypatch):
     response = client.post("/v1/resolve", headers=AUTH, json={"anchor_url": anchor("https://staging.justonestudio.com:443")})
     assert response.status_code == 200
     assert response.json()["token"] == "test-token"
+
+
+def test_turnstile_requires_api_key():
+    assert client.post("/v1/resolve/turnstile", json={"url": "https://example.test"}).status_code == 401
+
+
+def test_turnstile_returns_token(monkeypatch):
+    calls = {}
+
+    async def fake(url, timeout):
+        calls["args"] = (url, timeout)
+        return type("Result", (), {"is_solved": True, "response_token": "cf-token"})()
+
+    monkeypatch.setattr(app_module, "_requests", app_module.defaultdict(app_module.deque))
+    monkeypatch.setattr(app_module, "_solve_turnstile", fake)
+    response = client.post("/v1/resolve/turnstile", headers=AUTH, json={"url": "https://example.test/login", "timeout": 10})
+    assert response.status_code == 200
+    body = response.json()
+    assert body["solved"] is True
+    assert body["token"] == "cf-token"
+    assert body["origin"] == "https://example.test"
+    assert calls["args"] == ("https://example.test/login", 10)
+
+
+def test_turnstile_non_string_token_becomes_null(monkeypatch):
+    async def fake(url, timeout):
+        return type("Result", (), {"is_solved": True, "response_token": None})()
+
+    monkeypatch.setattr(app_module, "_requests", app_module.defaultdict(app_module.deque))
+    monkeypatch.setattr(app_module, "_solve_turnstile", fake)
+    response = client.post("/v1/resolve/turnstile", headers=AUTH, json={"url": "https://example.test"})
+    assert response.status_code == 200
+    assert response.json()["token"] is None
+
+
+def test_turnstile_rejects_unsafe_urls(monkeypatch):
+    monkeypatch.setattr(app_module, "_requests", app_module.defaultdict(app_module.deque))
+    for url in ("http://example.test", "https://127.0.0.1", "https://localhost", "https://intranet", "https://example.test:8443", "https://user:pw@example.test"):
+        response = client.post("/v1/resolve/turnstile", headers=AUTH, json={"url": url})
+        assert response.status_code == 400, url
+
+
+def test_turnstile_failure_returns_502(monkeypatch):
+    async def fake(url, timeout):
+        raise RuntimeError("secret detail")
+
+    monkeypatch.setattr(app_module, "_requests", app_module.defaultdict(app_module.deque))
+    monkeypatch.setattr(app_module, "_solve_turnstile", fake)
+    response = client.post("/v1/resolve/turnstile", headers=AUTH, json={"url": "https://example.test"})
+    assert response.status_code == 502
+    assert "secret" not in response.text

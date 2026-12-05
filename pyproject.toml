@@ -8,6 +8,7 @@ dependencies = [
   "uvicorn[standard]>=0.30,<1",
   "pydantic>=2.8,<3",
   "PyPasser[vision]==1.1.0",
+  "playwright>=1.40,<2",
 ]
 
 [project.optional-dependencies]

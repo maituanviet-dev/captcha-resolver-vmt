@@ -9,6 +9,7 @@ import asyncio
 import base64
 import hashlib
 import hmac
+import ipaddress
 import os
 import time
 from collections import defaultdict, deque
@@ -17,7 +18,7 @@ from urllib.parse import parse_qs, urlparse
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Request, status
 from pydantic import BaseModel, Field
-from pypasser.captcha import recaptcha
+from pypasser.captcha import recaptcha, turnstile
 
 
 GOOGLE_HOSTS = {"google.com", "www.google.com", "recaptcha.google.com"}
@@ -39,6 +40,11 @@ _rate_lock = asyncio.Lock()
 class ResolveRequest(BaseModel):
     anchor_url: str = Field(min_length=20, max_length=MAX_URL_LENGTH)
     timeout: float = Field(default=20, ge=3, le=60)
+
+
+class TurnstileRequest(BaseModel):
+    url: str = Field(min_length=10, max_length=MAX_URL_LENGTH)
+    timeout: float = Field(default=30, ge=3, le=60)
 
 
 class ResolveResponse(BaseModel):
@@ -79,6 +85,23 @@ def validate_anchor_url(anchor_url: str) -> str:
     if origin_url.port not in (None, 443):
         raise ValueError("Only HTTPS port 443 is allowed")
     return origin
+
+
+def validate_page_url(url: str) -> str:
+    parsed = urlparse(url)
+    host = (parsed.hostname or "").lower().rstrip(".")
+    if parsed.scheme != "https" or not host or parsed.username or parsed.password:
+        raise ValueError("Only an HTTPS page URL is accepted")
+    if parsed.port not in (None, 443):
+        raise ValueError("Only HTTPS port 443 is allowed")
+    try:
+        ipaddress.ip_address(host)
+    except ValueError:
+        if host == "localhost" or "." not in host:
+            raise ValueError("Internal hosts are not allowed") from None
+    else:
+        raise ValueError("IP address hosts are not allowed")
+    return f"https://{host}"
 
 
 async def authenticate(
@@ -134,6 +157,44 @@ async def resolve(payload: ResolveRequest, _: str = Depends(authenticate)) -> Re
     return ResolveResponse(
         solved=bool(result.is_solved),
         token=result.response_token or None,
+        origin=origin,
+        elapsed_ms=round((time.monotonic() - started) * 1000),
+    )
+
+
+async def _solve_turnstile(url: str, timeout: float):
+    from playwright.async_api import async_playwright
+
+    async with async_playwright() as pw:
+        browser = await pw.chromium.launch(headless=True)
+        try:
+            page = await browser.new_page()
+            await page.goto(url, wait_until="domcontentloaded", timeout=timeout * 1000)
+            return await turnstile.asolve(page, timeout=timeout)
+        finally:
+            await browser.close()
+
+
+@app.post("/v1/resolve/turnstile", response_model=ResolveResponse)
+async def resolve_turnstile(
+    payload: TurnstileRequest, _: str = Depends(authenticate)
+) -> ResolveResponse:
+    try:
+        origin = validate_page_url(payload.url)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    started = time.monotonic()
+    try:
+        result = await _solve_turnstile(payload.url, payload.timeout)
+    except Exception as exc:
+        # Avoid leaking URLs, credentials, or upstream response details.
+        raise HTTPException(status_code=502, detail=f"Resolver failed: {type(exc).__name__}") from exc
+
+    token = result.response_token
+    return ResolveResponse(
+        solved=bool(result.is_solved),
+        token=token if isinstance(token, str) and token else None,
         origin=origin,
         elapsed_ms=round((time.monotonic() - started) * 1000),
     )

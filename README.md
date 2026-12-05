@@ -9,11 +9,12 @@ python3.11 -m venv .venv
 source .venv/bin/activate
 pip install -e '.[dev]'
 cp .env.example .env
-export RESOLVER_API_KEY="$(openssl rand -hex 32)"
 uvicorn app:app --host 127.0.0.1 --port 8000
 ```
 
 ## Request
+
+Set `RESOLVER_API_KEY` in your client shell to the fixed key configured in `app.py`.
 
 ```bash
 curl -sS http://127.0.0.1:8000/v1/resolve \
@@ -41,11 +42,9 @@ Response:
 
 ```bash
 docker build -t captcha-resolver-vmt .
-docker run --rm -p 8000:8000 \
-  -e RESOLVER_API_KEY='replace-me' \
-  captcha-resolver-vmt
+docker run --rm -p 8000:8000 captcha-resolver-vmt
 ```
 
 ## Notes for Vercel
 
-This API depends on Python/PyPasser and outbound network behavior, so a small container host (Railway, Render, Fly.io, Cloud Run, or a VPS) is preferable to Vercel Functions. Keep `RESOLVER_API_KEY` server-side.
+This API depends on Python/PyPasser and outbound network behavior, so a small container host (Railway, Render, Fly.io, Cloud Run, or a VPS) is preferable to Vercel Functions. The fixed API key is present in the source code, so anyone with access to it can authenticate.
