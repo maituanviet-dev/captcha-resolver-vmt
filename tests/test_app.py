@@ -28,7 +28,7 @@ def test_health():
 
 def test_requires_api_key():
     assert client.post("/v1/resolve", json={"anchor_url": anchor("https://justonestudio.com:443")}).status_code == 401
-    assert client.post("/v1/resolve", headers={"Authorization": "Bearer test-secret"}, json={"anchor_url": anchor("https://justonestudio.com:443")}).status_code == 401
+    assert client.post("/v1/resolve", headers={"Authorization": "Bearer wrong-secret"}, json={"anchor_url": anchor("https://justonestudio.com:443")}).status_code == 401
 
 
 def test_rate_limit_allows_60_requests_per_minute(monkeypatch):
@@ -78,3 +78,55 @@ def test_returns_mocked_token(monkeypatch):
     response = client.post("/v1/resolve", headers=AUTH, json={"anchor_url": anchor("https://staging.justonestudio.com:443")})
     assert response.status_code == 200
     assert response.json()["token"] == "test-token"
+
+def configure_turnstile(monkeypatch):
+    monkeypatch.setattr(app_module, "TURNSTILE_SECRET_KEY", "test-turnstile-secret")
+    monkeypatch.setattr(app_module, "TURNSTILE_ALLOWED_HOSTNAMES", {"allowed.example"})
+    monkeypatch.setattr(app_module, "TURNSTILE_ALLOWED_ACTIONS", {"order"})
+    monkeypatch.setattr(app_module, "_requests", app_module.defaultdict(app_module.deque))
+
+def test_turnstile_verify_requires_configuration(monkeypatch):
+    monkeypatch.setattr(app_module, "TURNSTILE_SECRET_KEY", "")
+    monkeypatch.setattr(app_module, "TURNSTILE_ALLOWED_HOSTNAMES", set())
+    response = client.post("/v1/turnstile/verify", headers=AUTH, json={"token": "token"})
+    assert response.status_code == 503
+
+def test_turnstile_verify_accepts_allowlisted_hostname_and_action(monkeypatch):
+    configure_turnstile(monkeypatch)
+    monkeypatch.setattr(app_module, "_post_turnstile_siteverify", lambda token, remote_ip: {
+        "success": True,
+        "hostname": "allowed.example",
+        "action": "order",
+        "challenge_ts": "2026-12-05T00:00:00Z",
+        "error-codes": [],
+    })
+    response = client.post("/v1/turnstile/verify", headers=AUTH, json={
+        "token": "test-token", "remote_ip": "203.0.113.10", "expected_action": "order"
+    })
+    assert response.status_code == 200
+    assert response.json()["success"] is True
+    assert response.json()["hostname"] == "allowed.example"
+    assert response.json()["action"] == "order"
+
+def test_turnstile_verify_rejects_non_allowlisted_hostname(monkeypatch):
+    configure_turnstile(monkeypatch)
+    monkeypatch.setattr(app_module, "_post_turnstile_siteverify", lambda token, remote_ip: {
+        "success": True, "hostname": "evil.example", "action": "order", "error-codes": []
+    })
+    response = client.post("/v1/turnstile/verify", headers=AUTH, json={"token": "test-token"})
+    assert response.status_code == 403
+
+def test_turnstile_verify_rejects_non_allowlisted_action(monkeypatch):
+    configure_turnstile(monkeypatch)
+    monkeypatch.setattr(app_module, "_post_turnstile_siteverify", lambda token, remote_ip: {
+        "success": True, "hostname": "allowed.example", "action": "admin", "error-codes": []
+    })
+    response = client.post("/v1/turnstile/verify", headers=AUTH, json={"token": "test-token"})
+    assert response.status_code == 403
+
+def test_turnstile_verify_rejects_expected_action_before_upstream(monkeypatch):
+    configure_turnstile(monkeypatch)
+    response = client.post("/v1/turnstile/verify", headers=AUTH, json={
+        "token": "test-token", "expected_action": "admin"
+    })
+    assert response.status_code == 403
