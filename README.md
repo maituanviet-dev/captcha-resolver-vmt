@@ -44,6 +44,10 @@ Response:
 
 ## Docker
 
+The image includes Git to install the pinned PyPasser fork, plus Chromium and
+its system dependencies for Playwright. Browsers are installed in
+`/ms-playwright`, shared with the non-root `appuser` running the API.
+
 ```bash
 docker build -t captcha-resolver-vmt .
 docker run --rm -p 8000:8000 captcha-resolver-vmt
