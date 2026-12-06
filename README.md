@@ -4,6 +4,10 @@ Internal reCAPTCHA v3 test API. It validates the Google anchor URL and decoded `
 
 ## Local setup
 
+PyPasser is installed from the [maituanviet-dev fork](https://github.com/maituanviet-dev/PyPasser),
+pinned to commit `910c3def3d69e68d42d86ccba5a1b4cf105ee1ed` in `pyproject.toml`.
+The Python import remains `pypasser`.
+
 ```bash
 python3.11 -m venv .venv
 source .venv/bin/activate
