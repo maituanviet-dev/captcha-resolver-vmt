@@ -1,4 +1,4 @@
-"""Internal reCAPTCHA v3 test API.
+"""Internal CAPTCHA test API.
 
 The service never submits returned tokens to a target website.
 """
@@ -13,12 +13,13 @@ import ipaddress
 import os
 import time
 from collections import defaultdict, deque
-from typing import Annotated, Optional
+from typing import Annotated, Awaitable, Callable, Optional
 from urllib.parse import parse_qs, urlparse
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Request, status
 from pydantic import BaseModel, Field
 from pypasser.captcha import recaptcha, turnstile
+from pypasser.structs import SolverResult
 
 
 GOOGLE_HOSTS = {"google.com", "www.google.com", "recaptcha.google.com"}
@@ -43,6 +44,11 @@ class ResolveRequest(BaseModel):
 
 
 class TurnstileRequest(BaseModel):
+    url: str = Field(min_length=10, max_length=MAX_URL_LENGTH)
+    timeout: float = Field(default=30, ge=3, le=60)
+
+
+class RecaptchaV2Request(BaseModel):
     url: str = Field(min_length=10, max_length=MAX_URL_LENGTH)
     timeout: float = Field(default=30, ge=3, le=60)
 
@@ -162,7 +168,11 @@ async def resolve(payload: ResolveRequest, _: str = Depends(authenticate)) -> Re
     )
 
 
-async def _solve_turnstile(url: str, timeout: float):
+async def _solve_browser_captcha(
+    url: str,
+    timeout: float,
+    solver: Callable[..., Awaitable[SolverResult]],
+) -> SolverResult:
     from playwright.async_api import async_playwright
 
     async with async_playwright() as pw:
@@ -170,9 +180,17 @@ async def _solve_turnstile(url: str, timeout: float):
         try:
             page = await browser.new_page()
             await page.goto(url, wait_until="domcontentloaded", timeout=timeout * 1000)
-            return await turnstile.asolve(page, timeout=timeout)
+            return await solver(page, timeout=timeout)
         finally:
             await browser.close()
+
+
+async def _solve_turnstile(url: str, timeout: float) -> SolverResult:
+    return await _solve_browser_captcha(url, timeout, turnstile.asolve)
+
+
+async def _solve_recaptcha_v2(url: str, timeout: float) -> SolverResult:
+    return await _solve_browser_captcha(url, timeout, recaptcha.v2.asolve)
 
 
 @app.post("/v1/resolve/turnstile", response_model=ResolveResponse)
@@ -187,6 +205,31 @@ async def resolve_turnstile(
     started = time.monotonic()
     try:
         result = await _solve_turnstile(payload.url, payload.timeout)
+    except Exception as exc:
+        # Avoid leaking URLs, credentials, or upstream response details.
+        raise HTTPException(status_code=502, detail=f"Resolver failed: {type(exc).__name__}") from exc
+
+    token = result.response_token
+    return ResolveResponse(
+        solved=bool(result.is_solved),
+        token=token if isinstance(token, str) and token else None,
+        origin=origin,
+        elapsed_ms=round((time.monotonic() - started) * 1000),
+    )
+
+
+@app.post("/v1/resolve/recaptcha-v2", response_model=ResolveResponse)
+async def resolve_recaptcha_v2(
+    payload: RecaptchaV2Request, _: str = Depends(authenticate)
+) -> ResolveResponse:
+    try:
+        origin = validate_page_url(payload.url)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    started = time.monotonic()
+    try:
+        result = await _solve_recaptcha_v2(payload.url, payload.timeout)
     except Exception as exc:
         # Avoid leaking URLs, credentials, or upstream response details.
         raise HTTPException(status_code=502, detail=f"Resolver failed: {type(exc).__name__}") from exc
