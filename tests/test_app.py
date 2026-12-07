@@ -1,5 +1,6 @@
 import base64
 import importlib
+import json
 import os
 import asyncio
 from types import SimpleNamespace
@@ -16,6 +17,15 @@ from fastapi.testclient import TestClient
 
 client = TestClient(app_module.app)
 AUTH = {"Authorization": f"Bearer {app_module.API_KEY}"}
+
+
+@pytest.fixture(autouse=True)
+def clear_turnstile_proxy_env(monkeypatch):
+    for name in (
+        "TURNSTILE_PROXY_POOL", "TURNSTILE_PROXY_SERVER",
+        "TURNSTILE_PROXY_USERNAME", "TURNSTILE_PROXY_PASSWORD",
+    ):
+        monkeypatch.delenv(name, raising=False)
 
 
 def enc(origin: str) -> str:
@@ -213,7 +223,10 @@ def test_recaptcha_v2_shares_rate_limit(monkeypatch, v2_auth):
 
 @pytest.mark.parametrize("solver_name", ["turnstile", "recaptcha_v2"])
 @pytest.mark.parametrize("failure", [None, "navigation", "solver"])
-def test_browser_solver_wiring_and_cleanup(monkeypatch, solver_name, failure):
+@pytest.mark.parametrize("proxy_configured", [False, True])
+def test_browser_solver_wiring_and_cleanup(
+    monkeypatch, solver_name, failure, proxy_configured,
+):
     import playwright.async_api as playwright_api
 
     page = SimpleNamespace(goto=AsyncMock())
@@ -223,6 +236,14 @@ def test_browser_solver_wiring_and_cleanup(monkeypatch, solver_name, failure):
     context.__aenter__ = AsyncMock(return_value=SimpleNamespace(chromium=chromium))
     context.__aexit__ = AsyncMock(return_value=False)
     monkeypatch.setattr(playwright_api, "async_playwright", lambda: context)
+    proxy = None
+    if proxy_configured:
+        monkeypatch.setenv("TURNSTILE_PROXY_SERVER", "http://proxy.example.test:8080")
+        monkeypatch.setenv("TURNSTILE_PROXY_USERNAME", "proxy-user")
+        monkeypatch.setenv("TURNSTILE_PROXY_PASSWORD", "proxy-password")
+        if solver_name == "turnstile":
+            proxy = {"server": "http://proxy.example.test:8080",
+                     "username": "proxy-user", "password": "proxy-password"}
     result = SimpleNamespace(is_solved=True, response_token="test-token")
     solver = AsyncMock(return_value=result)
     module = app_module.turnstile if solver_name == "turnstile" else app_module.recaptcha.v2
@@ -237,7 +258,7 @@ def test_browser_solver_wiring_and_cleanup(monkeypatch, solver_name, failure):
             asyncio.run(invoke("https://example.test/form", 10))
     else:
         assert asyncio.run(invoke("https://example.test/form", 10)) is result
-    chromium.launch.assert_awaited_once_with(headless=True)
+    chromium.launch.assert_awaited_once_with(headless=True, proxy=proxy)
     page.goto.assert_awaited_once_with(
         "https://example.test/form", wait_until="domcontentloaded", timeout=10000)
     if failure == "navigation":
@@ -362,7 +383,7 @@ def test_sitekey_builds_safe_widget_and_preserves_url_query(sitekey_browser):
         "https://example.test/form?foo=a&bar=b#fragment", key, 10, action, cdata))
     assert result.is_solved
     assert result.response_token == "test-token"
-    chromium.launch.assert_awaited_once_with(channel="chromium", headless=True)
+    chromium.launch.assert_awaited_once_with(channel="chromium", headless=True, proxy=None)
     page.goto.assert_awaited_once_with("https://example.test/form/?foo=a&bar=b")
     pattern, handler = page.route.await_args.args
     assert pattern.fullmatch("https://example.test/form/?foo=a&bar=b")
@@ -437,3 +458,175 @@ def test_sitekey_navigation_errors_are_not_swallowed(sitekey_browser):
         asyncio.run(module.solve("https://example.test", "key", 10))
     browser.close.assert_awaited_once()
     manager.__aexit__.assert_awaited_once()
+
+
+@pytest.mark.parametrize("scheme", ["http", "https", "socks5"])
+def test_sitekey_uses_env_proxy(sitekey_browser, monkeypatch, scheme):
+    module, _, _, _, chromium, _ = sitekey_browser
+    server = f"{scheme}://proxy.example.test:8080"
+    monkeypatch.setenv("TURNSTILE_PROXY_SERVER", server + "/")
+    proxy = {"server": server}
+    if scheme != "socks5":
+        monkeypatch.setenv("TURNSTILE_PROXY_USERNAME", "proxy-user")
+        monkeypatch.setenv("TURNSTILE_PROXY_PASSWORD", "proxy-password")
+        proxy.update(username="proxy-user", password="proxy-password")
+    result = asyncio.run(module.solve("https://example.test", "key", 10))
+    assert result.is_solved
+    chromium.launch.assert_awaited_once_with(
+        channel="chromium", headless=True, proxy=proxy,
+    )
+
+
+@pytest.mark.parametrize("endpoint", ["turnstile", "turnstile-sitekey"])
+@pytest.mark.parametrize("config", [
+    {"SERVER": "http://user:private-proxy-password@proxy.example.test:8080"},
+    {"SERVER": "ftp://proxy.example.test:8080"},
+    {"SERVER": "http://proxy.example.test:bad"},
+    {"USERNAME": "proxy-user", "PASSWORD": "private-proxy-password"},
+    {"SERVER": "http://proxy.example.test:8080", "USERNAME": "proxy-user"},
+    {"SERVER": "socks5://proxy.example.test:1080",
+     "USERNAME": "proxy-user", "PASSWORD": "private-proxy-password"},
+])
+def test_turnstile_proxy_configuration_errors_are_sanitized(
+    monkeypatch, sitekey_auth, sitekey_browser, endpoint, config,
+):
+    import playwright.async_api as playwright_api
+
+    for name, value in config.items():
+        monkeypatch.setenv(f"TURNSTILE_PROXY_{name}", value)
+    factory = MagicMock()
+    monkeypatch.setattr(playwright_api, "async_playwright", factory)
+    response = client.post(
+        f"/v1/resolve/{endpoint}", headers=sitekey_auth,
+        json={"url": "https://example.test", "sitekey": "key"},
+    )
+    assert response.status_code == 503
+    assert "proxy" in response.json()["detail"].lower() or "SOCKS5" in response.json()["detail"]
+    assert "private-proxy-password" not in response.text
+    assert "proxy.example.test" not in response.text
+    factory.assert_not_called()
+    sitekey_browser[4].launch.assert_not_awaited()
+
+
+def test_sitekey_proxy_failure_does_not_fall_back_to_direct(
+    monkeypatch, sitekey_auth, sitekey_browser,
+):
+    _, _, _, _, chromium, _ = sitekey_browser
+    monkeypatch.setenv("TURNSTILE_PROXY_SERVER", "http://proxy.example.test:8080")
+    chromium.launch.side_effect = RuntimeError("private proxy authentication details")
+    response = client.post(
+        "/v1/resolve/turnstile-sitekey", headers=sitekey_auth,
+        json={"url": "https://example.test", "sitekey": "key"},
+    )
+    assert response.status_code == 502
+    assert response.json() == {"detail": "Resolver failed: RuntimeError"}
+    chromium.launch.assert_awaited_once_with(
+        channel="chromium", headless=True,
+        proxy={"server": "http://proxy.example.test:8080"},
+    )
+
+
+def test_turnstile_proxy_pool_wraps_and_returns_independent_settings(monkeypatch):
+    from turnstile_proxy import get_turnstile_proxy
+
+    proxies = [
+        {"server": f"http://cycle-{name}.example.test:8080",
+         "username": "proxy-user", "password": "proxy-password"}
+        for name in ("a", "b", "c")
+    ]
+    monkeypatch.setenv("TURNSTILE_PROXY_POOL", json.dumps(proxies))
+    selected = [get_turnstile_proxy() for _ in range(5)]
+    assert selected == [proxies[0], proxies[1], proxies[2], proxies[0], proxies[1]]
+    assert selected[0] is not None
+    selected[0]["password"] = "modified-by-caller"
+    assert get_turnstile_proxy() == proxies[2]
+    assert get_turnstile_proxy() == proxies[0]
+
+
+def test_turnstile_proxy_pool_is_thread_safe(monkeypatch):
+    from collections import Counter
+    from concurrent.futures import ThreadPoolExecutor
+
+    from turnstile_proxy import get_turnstile_proxy
+
+    proxies = [{"server": f"http://concurrent-{name}.example.test:8080"}
+               for name in ("a", "b", "c")]
+    monkeypatch.setenv("TURNSTILE_PROXY_POOL", json.dumps(proxies))
+    with ThreadPoolExecutor(max_workers=8) as executor:
+        selected = list(executor.map(lambda _: get_turnstile_proxy(), range(180)))
+    assert all(proxy is not None for proxy in selected)
+    counts = Counter(proxy["server"] for proxy in selected if proxy is not None)
+    assert counts == {proxy["server"]: 60 for proxy in proxies}
+
+
+def test_turnstile_proxy_pool_takes_precedence_over_single_proxy(monkeypatch):
+    from turnstile_proxy import get_turnstile_proxy
+
+    proxy = {"server": "http://precedence.example.test:8080"}
+    monkeypatch.setenv("TURNSTILE_PROXY_POOL", json.dumps([proxy]))
+    monkeypatch.setenv("TURNSTILE_PROXY_SERVER", "invalid-unused-server")
+    monkeypatch.setenv("TURNSTILE_PROXY_PASSWORD", "unused-password")
+    assert get_turnstile_proxy() == proxy
+
+
+def test_cloudflare_endpoints_share_rotation_and_recaptcha_does_not_advance(
+    monkeypatch, sitekey_browser,
+):
+    import playwright.async_api as playwright_api
+
+    sitekey_module, _, _, _, sitekey_chromium, _ = sitekey_browser
+    proxies = [{"server": f"http://shared-{name}.example.test:8080"}
+               for name in ("a", "b")]
+    monkeypatch.setenv("TURNSTILE_PROXY_POOL", json.dumps(proxies))
+    page = SimpleNamespace(goto=AsyncMock())
+    browser = SimpleNamespace(new_page=AsyncMock(return_value=page), close=AsyncMock())
+    chromium = SimpleNamespace(launch=AsyncMock(return_value=browser))
+    manager = MagicMock()
+    manager.__aenter__ = AsyncMock(return_value=SimpleNamespace(chromium=chromium))
+    manager.__aexit__ = AsyncMock(return_value=False)
+    monkeypatch.setattr(playwright_api, "async_playwright", lambda: manager)
+    result = SimpleNamespace(is_solved=True, response_token="token")
+    monkeypatch.setattr(app_module.turnstile, "asolve", AsyncMock(return_value=result))
+    monkeypatch.setattr(app_module.recaptcha.v2, "asolve", AsyncMock(return_value=result))
+
+    async def run():
+        await app_module._solve_turnstile("https://example.test", 10)
+        await sitekey_module.solve("https://example.test", "key", 10)
+        await app_module._solve_recaptcha_v2("https://example.test", 10)
+        await sitekey_module.solve("https://example.test", "key", 10)
+
+    asyncio.run(run())
+    assert [call.kwargs["proxy"] for call in chromium.launch.await_args_list] == [
+        proxies[0], None,
+    ]
+    assert [call.kwargs["proxy"] for call in sitekey_chromium.launch.await_args_list] == [
+        proxies[1], proxies[0],
+    ]
+
+
+@pytest.mark.parametrize("endpoint", ["turnstile", "turnstile-sitekey"])
+@pytest.mark.parametrize("pool", [
+    "private-proxy-password",
+    "[]",
+    '[{"server":"http://proxy.example.test:8080","password":"private-proxy-password"}]',
+    '[{"server":42}]',
+    '[{"server":"http://proxy.example.test:8080","bypass":"*"}]',
+])
+def test_invalid_proxy_pool_fails_closed(
+    monkeypatch, sitekey_auth, sitekey_browser, endpoint, pool,
+):
+    import playwright.async_api as playwright_api
+
+    monkeypatch.setenv("TURNSTILE_PROXY_POOL", pool)
+    monkeypatch.setenv("TURNSTILE_PROXY_SERVER", "http://fallback.example.test:8080")
+    factory = MagicMock()
+    monkeypatch.setattr(playwright_api, "async_playwright", factory)
+    response = client.post(
+        f"/v1/resolve/{endpoint}", headers=sitekey_auth,
+        json={"url": "https://example.test", "sitekey": "key"},
+    )
+    assert response.status_code == 503
+    assert "private-proxy-password" not in response.text
+    assert "proxy.example.test" not in response.text
+    factory.assert_not_called()
+    sitekey_browser[4].launch.assert_not_awaited()

@@ -19,12 +19,15 @@ from patchright.async_api import Route, async_playwright
 from patchright.async_api import TimeoutError as BrowserTimeoutError
 from pypasser.structs import SolverResult
 
+from turnstile_proxy import get_turnstile_proxy
+
 logger = logging.getLogger(__name__)
 
 
 async def _run(
     url: str, sitekey: str, action: str | None, cdata: str | None,
 ) -> SolverResult:
+    proxy = get_turnstile_proxy()
     attributes = [f'data-sitekey="{escape(sitekey, quote=True)}"']
     if action is not None:
         attributes.append(f'data-action="{escape(action, quote=True)}"')
@@ -47,7 +50,9 @@ async def _run(
         await route.fulfill(status=200, content_type="text/html", body=html)
 
     async with async_playwright() as playwright:
-        browser = await playwright.chromium.launch(channel="chromium", headless=True)
+        browser = await playwright.chromium.launch(
+            channel="chromium", headless=True, proxy=proxy
+        )
         try:
             context = await browser.new_context()
             page = await context.new_page()

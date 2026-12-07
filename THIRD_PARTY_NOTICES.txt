@@ -14,8 +14,9 @@ https://github.com/Theyka/Turnstile-Solver/blob/a1fca97759defd2d6438ee05c3b09b88
 https://creativecommons.org/licenses/by-nc/4.0/legalcode
 
 Changes made here: integration with FastAPI response types, per-request browser
-lifecycle, escaped HTML attributes, explicit retry logging and a processing
-deadline. The upstream browser pool, IP lookup, token logging and result-file
+lifecycle, escaped HTML attributes, explicit retry logging, a processing
+deadline and server-side round-robin proxy support. The upstream browser pool, IP lookup,
+token logging and result-file
 persistence are not included.
 
 Use this module only for noncommercial experiments. Commercial use requires

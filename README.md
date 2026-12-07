@@ -119,6 +119,56 @@ returns 504, and browser/upstream exceptions return sanitized 502 errors.
 Unlike the older browser endpoints, `timeout` is a processing budget for the
 entire solve operation; browser cleanup can add some time after cancellation.
 
+## Cloudflare-only proxy
+
+The following server environment variables apply only to
+`/v1/resolve/turnstile` and `/v1/resolve/turnstile-sitekey`:
+
+```dotenv
+TURNSTILE_PROXY_SERVER=http://proxy-host.example:8080
+TURNSTILE_PROXY_USERNAME=your-proxy-username
+TURNSTILE_PROXY_PASSWORD=your-proxy-password
+```
+
+The server must be an `http://`, `https://`, or `socks5://` URL. Keep credentials
+in the separate username/password variables, not in the URL. Both credentials
+must be set together; unauthenticated proxies may leave both empty. Chromium
+does not support authenticated SOCKS5 proxies.
+
+For round-robin rotation, set `TURNSTILE_PROXY_POOL` to a JSON array on one
+unquoted line in the private env file:
+
+```dotenv
+TURNSTILE_PROXY_POOL=[{"server":"http://proxy-a.example:8080","username":"user-a","password":"password-a"},{"server":"http://proxy-b.example:8080","username":"user-b","password":"password-b"}]
+```
+
+The two Cloudflare endpoints share one thread-safe rotation cursor per process.
+Each request selects the next proxy; the same proxy remains in use throughout
+that request. reCAPTCHA requests do not advance the cursor. The cursor wraps
+after the last entry and resets when the pool configuration changes or the
+process restarts. Use the Docker default of one Uvicorn worker for one shared
+rotation; multiple workers each have their own cursor.
+
+The pool takes precedence over the single-proxy variables above. Empty arrays,
+invalid JSON, or invalid entries return sanitized 503 errors without falling
+back to a single proxy or a direct connection. Keep only tested working proxies
+in the pool. Runtime health checks and retries with a different proxy within
+the same CAPTCHA solve are not performed. Once a proxy is selected, its rotation
+slot is consumed even if that solve fails.
+
+All browser page and Cloudflare resource requests for these two endpoints use
+the configured proxy. `/v1/resolve` and `/v1/resolve/recaptcha-v2` remain unchanged
+and do not use these variables. No configured proxy means direct connections,
+as before. Invalid proxy configuration returns a sanitized 503; connection or
+authentication failures never trigger a direct-connection fallback.
+
+Use a private, Git-ignored file such as `.env.turnstile-proxy`, with mode `600`,
+and pass it to Docker using `--env-file .env.turnstile-proxy`. Local Uvicorn may
+load a suitable dotenv file explicitly with `--env-file`; files are not loaded
+automatically. Do not commit proxy lists/credentials or print them in logs.
+Proxy routing does not guarantee a real challenge will succeed or that the
+target website will accept a returned token.
+
 ## Docker
 
 The image includes Git to install the pinned PyPasser fork, `libatomic1` for

@@ -17,11 +17,13 @@ from typing import Annotated, Awaitable, Callable, Optional
 from urllib.parse import parse_qs, urlparse
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Request, status
+from playwright.async_api import ProxySettings
 from pydantic import BaseModel, Field
 from pypasser.captcha import recaptcha, turnstile
 from pypasser.structs import SolverResult
-from sitekey_turnstile import solve as _solve_turnstile_sitekey
 
+from sitekey_turnstile import solve as _solve_turnstile_sitekey
+from turnstile_proxy import TurnstileProxyConfigurationError, get_turnstile_proxy
 
 GOOGLE_HOSTS = {"google.com", "www.google.com", "recaptcha.google.com"}
 ANCHOR_PATHS = {"/recaptcha/api2/anchor", "/recaptcha/enterprise/anchor"}
@@ -181,11 +183,13 @@ async def _solve_browser_captcha(
     url: str,
     timeout: float,
     solver: Callable[..., Awaitable[SolverResult]],
+    *,
+    proxy: ProxySettings | None = None,
 ) -> SolverResult:
     from playwright.async_api import async_playwright
 
     async with async_playwright() as pw:
-        browser = await pw.chromium.launch(headless=True)
+        browser = await pw.chromium.launch(headless=True, proxy=proxy)
         try:
             page = await browser.new_page()
             await page.goto(url, wait_until="domcontentloaded", timeout=timeout * 1000)
@@ -195,7 +199,9 @@ async def _solve_browser_captcha(
 
 
 async def _solve_turnstile(url: str, timeout: float) -> SolverResult:
-    return await _solve_browser_captcha(url, timeout, turnstile.asolve)
+    return await _solve_browser_captcha(
+        url, timeout, turnstile.asolve, proxy=get_turnstile_proxy()
+    )
 
 
 async def _solve_recaptcha_v2(url: str, timeout: float) -> SolverResult:
@@ -214,6 +220,8 @@ async def resolve_turnstile(
     started = time.monotonic()
     try:
         result = await _solve_turnstile(payload.url, payload.timeout)
+    except TurnstileProxyConfigurationError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
     except Exception as exc:
         # Avoid leaking URLs, credentials, or upstream response details.
         raise HTTPException(status_code=502, detail=f"Resolver failed: {type(exc).__name__}") from exc
@@ -275,6 +283,8 @@ async def resolve_turnstile_sitekey(
             action=payload.action,
             cdata=payload.cdata,
         )
+    except TurnstileProxyConfigurationError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
     except asyncio.TimeoutError as exc:
         raise HTTPException(
             status_code=504, detail="Turnstile sitekey experiment timed out"
