@@ -5,11 +5,11 @@ WORKDIR /app
 RUN apt-get update \
     && apt-get install -y --no-install-recommends git ca-certificates libatomic1 \
     && rm -rf /var/lib/apt/lists/*
-COPY pyproject.toml ./
+COPY pyproject.toml app.py sitekey_turnstile.py THIRD_PARTY_NOTICES.txt ./
 RUN pip install --no-cache-dir . \
     && python -m playwright install --with-deps chromium \
+    && python -m patchright install --with-deps chromium \
     && rm -rf /var/lib/apt/lists/*
-COPY app.py ./
 RUN useradd --create-home appuser && chown -R appuser:appuser /app
 USER appuser
 EXPOSE 8000

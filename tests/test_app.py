@@ -246,3 +246,194 @@ def test_browser_solver_wiring_and_cleanup(monkeypatch, solver_name, failure):
         solver.assert_awaited_once_with(page, timeout=10)
     browser.close.assert_awaited_once()
     context.__aexit__.assert_awaited_once()
+
+
+@pytest.fixture
+def sitekey_auth(v2_auth, monkeypatch):
+    monkeypatch.setenv("ENABLE_TURNSTILE_SITEKEY_EXPERIMENT", "1")
+    return v2_auth
+
+
+def test_sitekey_experiment_is_opt_in(monkeypatch, v2_auth):
+    monkeypatch.delenv("ENABLE_TURNSTILE_SITEKEY_EXPERIMENT", raising=False)
+    solver = AsyncMock()
+    monkeypatch.setattr(app_module, "_solve_turnstile_sitekey", solver)
+    response = client.post("/v1/resolve/turnstile-sitekey", headers=v2_auth,
+                           json={"url": "https://example.test", "sitekey": "test-key"})
+    assert response.status_code == 503
+    solver.assert_not_awaited()
+
+
+def test_sitekey_requires_auth(sitekey_auth):
+    response = client.post("/v1/resolve/turnstile-sitekey",
+                           json={"url": "https://example.test", "sitekey": "test-key"})
+    assert response.status_code == 401
+
+
+@pytest.mark.parametrize("solved,token", [(True, "sitekey-token"), (False, None)])
+def test_sitekey_response_and_options(monkeypatch, sitekey_auth, solved, token):
+    solver = AsyncMock(return_value=SimpleNamespace(is_solved=solved, response_token=token))
+    monkeypatch.setattr(app_module, "_solve_turnstile_sitekey", solver)
+    payload = {"url": "https://example.test/form", "sitekey": "test-key",
+               "action": "submit", "cdata": "test-context", "timeout": 10}
+    response = client.post("/v1/resolve/turnstile-sitekey", headers=sitekey_auth, json=payload)
+    assert response.status_code == 200
+    body = response.json()
+    assert set(body) == {"solved", "token", "origin", "elapsed_ms"}
+    assert body["solved"] is solved
+    assert body["token"] == token
+    assert body["origin"] == "https://example.test"
+    assert isinstance(body["elapsed_ms"], int) and body["elapsed_ms"] >= 0
+    solver.assert_awaited_once_with(**payload)
+
+
+@pytest.mark.parametrize("payload,status", [
+    ({"url": "https://example.test"}, 422),
+    ({"url": "https://example.test", "sitekey": ""}, 422),
+    ({"url": "https://example.test", "sitekey": "key", "timeout": 61}, 422),
+    ({"url": "https://example.test", "sitekey": "key", "timeout": 2}, 422),
+    ({"url": "http://example.test", "sitekey": "key"}, 400),
+    ({"url": "https://127.0.0.1", "sitekey": "key"}, 400),
+    ({"url": "https://example.test:bad", "sitekey": "key"}, 400),
+])
+def test_sitekey_rejects_invalid_request(monkeypatch, sitekey_auth, payload, status):
+    solver = AsyncMock()
+    monkeypatch.setattr(app_module, "_solve_turnstile_sitekey", solver)
+    response = client.post("/v1/resolve/turnstile-sitekey", headers=sitekey_auth, json=payload)
+    assert response.status_code == status
+    solver.assert_not_awaited()
+
+
+@pytest.mark.parametrize("error,status,detail", [
+    (RuntimeError("private upstream info"), 502, "Resolver failed: RuntimeError"),
+    (asyncio.TimeoutError(), 504, "Turnstile sitekey experiment timed out"),
+])
+def test_sitekey_surfaces_sanitized_errors(
+    monkeypatch, sitekey_auth, error, status, detail,
+):
+    monkeypatch.setattr(app_module, "_solve_turnstile_sitekey", AsyncMock(side_effect=error))
+    response = client.post("/v1/resolve/turnstile-sitekey", headers=sitekey_auth,
+                           json={"url": "https://example.test", "sitekey": "key"})
+    assert response.status_code == status
+    assert response.json() == {"detail": detail}
+
+
+def test_sitekey_shares_rate_limit(monkeypatch, sitekey_auth):
+    monkeypatch.setattr(app_module, "RATE_LIMIT", 1)
+    result = SimpleNamespace(is_solved=False, response_token=None)
+    monkeypatch.setattr(app_module, "_solve_turnstile", AsyncMock(return_value=result))
+    solver = AsyncMock(return_value=result)
+    monkeypatch.setattr(app_module, "_solve_turnstile_sitekey", solver)
+    assert client.post("/v1/resolve/turnstile", headers=sitekey_auth,
+                       json={"url": "https://example.test"}).status_code == 200
+    assert client.post("/v1/resolve/turnstile-sitekey", headers=sitekey_auth,
+                       json={"url": "https://example.test", "sitekey": "key"}).status_code == 429
+    solver.assert_not_awaited()
+
+
+@pytest.fixture
+def sitekey_browser(monkeypatch):
+    import sitekey_turnstile as module
+
+    widget = SimpleNamespace(click=AsyncMock())
+    page = SimpleNamespace(
+        route=AsyncMock(), goto=AsyncMock(), eval_on_selector=AsyncMock(),
+        locator=MagicMock(return_value=widget),
+        input_value=AsyncMock(return_value="test-token"),
+    )
+    context = SimpleNamespace(new_page=AsyncMock(return_value=page))
+    browser = SimpleNamespace(new_context=AsyncMock(return_value=context), close=AsyncMock())
+    chromium = SimpleNamespace(launch=AsyncMock(return_value=browser))
+    manager = MagicMock()
+    manager.__aenter__ = AsyncMock(return_value=SimpleNamespace(chromium=chromium))
+    manager.__aexit__ = AsyncMock(return_value=False)
+    monkeypatch.setattr(module, "async_playwright", lambda: manager)
+    return module, page, widget, browser, chromium, manager
+
+
+def test_sitekey_builds_safe_widget_and_preserves_url_query(sitekey_browser):
+    from html.parser import HTMLParser
+
+    module, page, widget, browser, chromium, manager = sitekey_browser
+    key = 'key"><script>unexpected()</script>'
+    action = 'submit" data-extra="bad'
+    cdata = "<test>&\"'"
+    result = asyncio.run(module.solve(
+        "https://example.test/form?foo=a&bar=b#fragment", key, 10, action, cdata))
+    assert result.is_solved
+    assert result.response_token == "test-token"
+    chromium.launch.assert_awaited_once_with(channel="chromium", headless=True)
+    page.goto.assert_awaited_once_with("https://example.test/form/?foo=a&bar=b")
+    pattern, handler = page.route.await_args.args
+    assert pattern.fullmatch("https://example.test/form/?foo=a&bar=b")
+    assert not pattern.fullmatch("https://other.test/form/?foo=a&bar=b")
+    route = SimpleNamespace(fulfill=AsyncMock())
+    asyncio.run(handler(route))
+    tags = []
+
+    class Parser(HTMLParser):
+        def handle_starttag(self, tag, attrs):
+            tags.append((tag, dict(attrs)))
+
+    Parser().feed(route.fulfill.await_args.kwargs["body"])
+    div = next(attrs for tag, attrs in tags if tag == "div")
+    assert div == {"class": "cf-turnstile", "style": "background: white;",
+                   "data-sitekey": key, "data-action": action, "data-cdata": cdata}
+    assert sum(tag == "script" for tag, _ in tags) == 1
+    page.eval_on_selector.assert_awaited_once_with(
+        "//div[@class='cf-turnstile']", "el => el.style.width = '70px'"
+    )
+    widget.click.assert_not_awaited()
+    browser.close.assert_awaited_once()
+    manager.__aexit__.assert_awaited_once()
+
+
+@pytest.mark.parametrize("input_ready", [True, False])
+def test_sitekey_retries_pending_input_then_returns_token(sitekey_browser, input_ready):
+    module, page, widget, browser, _, _ = sitekey_browser
+    pending = "" if input_ready else module.BrowserTimeoutError("input not ready")
+    page.input_value.side_effect = [pending, "test-token"]
+    result = asyncio.run(module.solve("https://example.test", "key", 10))
+    assert result.response_token == "test-token"
+    if input_ready:
+        widget.click.assert_awaited_once_with(timeout=1000)
+    else:
+        widget.click.assert_not_awaited()
+    browser.close.assert_awaited_once()
+
+
+def test_sitekey_exhaustion_returns_unsolved_and_closes_browser(sitekey_browser):
+    module, page, widget, browser, _, _ = sitekey_browser
+    page.input_value.return_value = ""
+    widget.click.side_effect = module.BrowserTimeoutError("widget not ready")
+    result = asyncio.run(module.solve("https://example.test", "key", 15))
+    assert not result.is_solved
+    assert result.response_token is None
+    browser.close.assert_awaited_once()
+
+
+def test_sitekey_deadline_cancels_work_and_closes_browser(sitekey_browser):
+    module, page, _, browser, _, manager = sitekey_browser
+    cancelled = []
+
+    async def never_finishes(*args, **kwargs):
+        try:
+            await asyncio.Event().wait()
+        finally:
+            cancelled.append(True)
+
+    page.goto.side_effect = never_finishes
+    with pytest.raises(asyncio.TimeoutError):
+        asyncio.run(module.solve("https://example.test", "key", 0.02))
+    assert cancelled == [True]
+    browser.close.assert_awaited_once()
+    manager.__aexit__.assert_awaited_once()
+
+
+def test_sitekey_navigation_errors_are_not_swallowed(sitekey_browser):
+    module, page, _, browser, _, manager = sitekey_browser
+    page.goto.side_effect = RuntimeError("navigation failed")
+    with pytest.raises(RuntimeError, match="navigation failed"):
+        asyncio.run(module.solve("https://example.test", "key", 10))
+    browser.close.assert_awaited_once()
+    manager.__aexit__.assert_awaited_once()

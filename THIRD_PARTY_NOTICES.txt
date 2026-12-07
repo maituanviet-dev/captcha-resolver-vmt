@@ -1,0 +1,22 @@
+Noncommercial Turnstile sitekey experiment
+========================================
+
+sitekey_turnstile.py adapts the widget setup and response retrieval flow from
+Theyka/Turnstile-Solver, api_solver.py, by Theyka and repository contributors.
+
+Source version:
+https://github.com/Theyka/Turnstile-Solver/blob/a1fca97759defd2d6438ee05c3b09b887b8081e4/api_solver.py
+
+This adapted module is licensed under Creative Commons
+Attribution-NonCommercial 4.0 International (CC BY-NC 4.0).
+The upstream license terms and disclaimer are available at:
+https://github.com/Theyka/Turnstile-Solver/blob/a1fca97759defd2d6438ee05c3b09b887b8081e4/LICENSE
+https://creativecommons.org/licenses/by-nc/4.0/legalcode
+
+Changes made here: integration with FastAPI response types, per-request browser
+lifecycle, escaped HTML attributes, explicit retry logging and a processing
+deadline. The upstream browser pool, IP lookup, token logging and result-file
+persistence are not included.
+
+Use this module only for noncommercial experiments. Commercial use requires
+appropriate permission from the rights holders. No warranty is provided.

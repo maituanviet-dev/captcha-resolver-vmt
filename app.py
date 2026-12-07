@@ -20,6 +20,7 @@ from fastapi import Depends, FastAPI, Header, HTTPException, Request, status
 from pydantic import BaseModel, Field
 from pypasser.captcha import recaptcha, turnstile
 from pypasser.structs import SolverResult
+from sitekey_turnstile import solve as _solve_turnstile_sitekey
 
 
 GOOGLE_HOSTS = {"google.com", "www.google.com", "recaptcha.google.com"}
@@ -50,6 +51,14 @@ class TurnstileRequest(BaseModel):
 
 class RecaptchaV2Request(BaseModel):
     url: str = Field(min_length=10, max_length=MAX_URL_LENGTH)
+    timeout: float = Field(default=30, ge=3, le=60)
+
+
+class TurnstileSitekeyRequest(BaseModel):
+    url: str = Field(min_length=10, max_length=MAX_URL_LENGTH)
+    sitekey: str = Field(min_length=1, max_length=128)
+    action: Optional[str] = Field(default=None, min_length=1, max_length=32)
+    cdata: Optional[str] = Field(default=None, min_length=1, max_length=255)
     timeout: float = Field(default=30, ge=3, le=60)
 
 
@@ -233,6 +242,47 @@ async def resolve_recaptcha_v2(
     except Exception as exc:
         # Avoid leaking URLs, credentials, or upstream response details.
         raise HTTPException(status_code=502, detail=f"Resolver failed: {type(exc).__name__}") from exc
+
+    token = result.response_token
+    return ResolveResponse(
+        solved=bool(result.is_solved),
+        token=token if isinstance(token, str) and token else None,
+        origin=origin,
+        elapsed_ms=round((time.monotonic() - started) * 1000),
+    )
+
+
+@app.post("/v1/resolve/turnstile-sitekey", response_model=ResolveResponse)
+async def resolve_turnstile_sitekey(
+    payload: TurnstileSitekeyRequest, _: str = Depends(authenticate)
+) -> ResolveResponse:
+    if os.getenv("ENABLE_TURNSTILE_SITEKEY_EXPERIMENT") != "1":
+        raise HTTPException(
+            status_code=503,
+            detail="Noncommercial Turnstile sitekey experiment is disabled",
+        )
+    try:
+        origin = validate_page_url(payload.url)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    started = time.monotonic()
+    try:
+        result = await _solve_turnstile_sitekey(
+            url=payload.url,
+            sitekey=payload.sitekey,
+            timeout=payload.timeout,
+            action=payload.action,
+            cdata=payload.cdata,
+        )
+    except asyncio.TimeoutError as exc:
+        raise HTTPException(
+            status_code=504, detail="Turnstile sitekey experiment timed out"
+        ) from exc
+    except Exception as exc:
+        raise HTTPException(
+            status_code=502, detail=f"Resolver failed: {type(exc).__name__}"
+        ) from exc
 
     token = result.response_token
     return ResolveResponse(
