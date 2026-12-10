@@ -210,6 +210,76 @@ def test_recaptcha_v2_failure_is_sanitized(monkeypatch, v2_auth):
     assert response.json() == {"detail": "Resolver failed: RuntimeError"}
 
 
+def test_recaptcha_v2_passes_open_selector_from_body(monkeypatch, v2_auth):
+    solver = AsyncMock(return_value=SimpleNamespace(is_solved=False, response_token=None))
+    monkeypatch.setattr(app_module, "_solve_recaptcha_v2", solver)
+    response = client.post(
+        "/v1/resolve/recaptcha-v2", headers=v2_auth,
+        json={"url": "https://example.test/form", "open_selector": "#IMAGE5", "timeout": 10},
+    )
+    assert response.status_code == 200
+    solver.assert_awaited_once_with("https://example.test/form", 10, "#IMAGE5")
+
+
+@pytest.mark.parametrize("widget_count,response_count", [(2, 1), (1, 2), (1, 1)])
+def test_recaptcha_v2_opened_form_selection(
+    monkeypatch, widget_count, response_count,
+):
+    checkbox_frame = SimpleNamespace(locator=MagicMock())
+    response = MagicMock()
+    response.count = AsyncMock(return_value=response_count)
+    checkbox = MagicMock()
+    checkbox.wait_for = AsyncMock()
+    checkbox.element_handle = AsyncMock(return_value=SimpleNamespace(
+        content_frame=AsyncMock(return_value=checkbox_frame),
+    ))
+    checkbox.locator.return_value.locator.return_value = response
+    checkboxes = MagicMock(first=checkbox)
+    checkboxes.count = AsyncMock(return_value=widget_count)
+    opener = SimpleNamespace(click=AsyncMock())
+    page = MagicMock()
+    page.locator.side_effect = lambda css: opener if css == "#IMAGE5" else checkboxes
+    solve = AsyncMock(return_value=SimpleNamespace(is_solved=True, response_token="selected"))
+    monkeypatch.setattr(app_module.recaptcha.v2.AsyncV2Solver, "solve", solve)
+
+    async def loaded_page(url, timeout, solver):
+        return await solver(page, timeout=timeout)
+
+    monkeypatch.setattr(app_module, "_solve_browser_captcha", loaded_page)
+    if widget_count != 1 or response_count != 1:
+        with pytest.raises(app_module.RecaptchaWidgetError):
+            asyncio.run(app_module._solve_recaptcha_v2("https://example.test", 3, "#IMAGE5"))
+        solve.assert_not_awaited()
+    else:
+        result = asyncio.run(app_module._solve_recaptcha_v2(
+            "https://example.test", 3, "#IMAGE5",
+        ))
+        assert result.response_token == "selected"
+        adapter = solve.await_args.args[0]
+        assert adapter._locator(".g-recaptcha-response", None) is response
+        assert adapter._locator("#recaptcha-anchor", app_module.CHECKBOX_FRAME) is (
+            checkbox_frame.locator.return_value
+        )
+        checkbox_frame.locator.assert_called_once_with("#recaptcha-anchor")
+        adapter._locator("#recaptcha-audio-button", app_module.AUDIO_FRAME)
+        page.frame_locator.assert_called_once_with(
+            "iframe[src*='/recaptcha/'][src*='/bframe']:visible"
+        )
+    opener.click.assert_awaited_once_with(timeout=3000)
+
+
+def test_recaptcha_form_attribute_probe_never_waits_forever(monkeypatch):
+    attr = AsyncMock(return_value=None)
+    monkeypatch.setattr(app_module.AsyncPlaywrightAdapter, "attr", attr)
+    adapter = app_module._FormRecaptchaAdapter(MagicMock(), MagicMock(), MagicMock())
+    asyncio.run(adapter.attr("#recaptcha-audio-button", "disabled",
+                             frame=app_module.AUDIO_FRAME, timeout=0))
+    attr.assert_awaited_once_with(
+        "#recaptcha-audio-button", "disabled",
+        frame=app_module.AUDIO_FRAME, timeout=0.1,
+    )
+
+
 def test_recaptcha_v2_shares_rate_limit(monkeypatch, v2_auth):
     monkeypatch.setattr(app_module, "RATE_LIMIT", 1)
     solver = AsyncMock(return_value=SimpleNamespace(is_solved=False, response_token=None))

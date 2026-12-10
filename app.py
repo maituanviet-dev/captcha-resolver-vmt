@@ -13,13 +13,15 @@ import ipaddress
 import os
 import time
 from collections import defaultdict, deque
-from typing import Annotated, Awaitable, Callable, Optional
+from typing import Annotated, Any, Awaitable, Callable, Optional
 from urllib.parse import parse_qs, urlparse
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Request, status
-from playwright.async_api import ProxySettings
+from playwright.async_api import Frame, Locator, Page, ProxySettings
 from pydantic import BaseModel, Field
+from pypasser.browsers.playwright import AsyncPlaywrightAdapter
 from pypasser.captcha import recaptcha, turnstile
+from pypasser.captcha.recaptcha.v2.flow import AUDIO_FRAME, CHECKBOX_FRAME, TOKEN_SELECTORS
 from pypasser.structs import SolverResult
 
 from sitekey_turnstile import solve as _solve_turnstile_sitekey
@@ -54,6 +56,7 @@ class TurnstileRequest(BaseModel):
 class RecaptchaV2Request(BaseModel):
     url: str = Field(min_length=10, max_length=MAX_URL_LENGTH)
     timeout: float = Field(default=30, ge=3, le=60)
+    open_selector: Optional[str] = Field(default=None, min_length=1, max_length=512)
 
 
 class TurnstileSitekeyRequest(BaseModel):
@@ -204,8 +207,60 @@ async def _solve_turnstile(url: str, timeout: float) -> SolverResult:
     )
 
 
-async def _solve_recaptcha_v2(url: str, timeout: float) -> SolverResult:
-    return await _solve_browser_captcha(url, timeout, recaptcha.v2.asolve)
+class RecaptchaWidgetError(RuntimeError):
+    """The opened form does not identify a unique CAPTCHA widget."""
+
+
+class _FormRecaptchaAdapter(AsyncPlaywrightAdapter):
+    def __init__(self, page: Page, checkbox_frame: Frame, response: Locator) -> None:
+        super().__init__(page)
+        self.checkbox_frame = checkbox_frame
+        self.response = response
+
+    def _locator(self, css: str, frame: Any | None) -> Locator:
+        if frame == CHECKBOX_FRAME:
+            return self.checkbox_frame.locator(css)
+        if frame == AUDIO_FRAME:
+            return self.page.frame_locator(
+                "iframe[src*='/recaptcha/'][src*='/bframe']:visible"
+            ).locator(css)
+        if frame is None and css in TOKEN_SELECTORS:
+            return self.response
+        return super()._locator(css, frame)
+
+    async def attr(
+        self, css: str, attribute: str, frame: Any | None = None, timeout: float = 10,
+    ) -> str | None:
+        # PyPasser uses zero for a probe; Playwright treats it as an infinite wait.
+        return await super().attr(css, attribute, frame=frame, timeout=max(timeout, 0.1))
+
+
+async def _solve_recaptcha_v2(
+    url: str, timeout: float, open_selector: str | None = None,
+) -> SolverResult:
+    if open_selector is None:
+        return await _solve_browser_captcha(url, timeout, recaptcha.v2.asolve)
+
+    async def solve_opened_form(page: Page, timeout: float) -> SolverResult:
+        await page.locator(open_selector).click(timeout=timeout * 1000)
+        checkboxes = page.locator(f"{CHECKBOX_FRAME}:visible")
+        await checkboxes.first.wait_for(state="visible", timeout=timeout * 1000)
+        if await checkboxes.count() != 1:
+            raise RecaptchaWidgetError("Opened form must expose exactly one reCAPTCHA widget")
+        checkbox = checkboxes.first
+        handle = await checkbox.element_handle()
+        frame = await handle.content_frame() if handle is not None else None
+        if frame is None:
+            raise RecaptchaWidgetError("Opened reCAPTCHA frame is unavailable")
+        response = checkbox.locator(
+            "xpath=ancestor::*[.//textarea[@name='g-recaptcha-response']][1]"
+        ).locator("textarea[name='g-recaptcha-response']")
+        if await response.count() != 1:
+            raise RecaptchaWidgetError("Opened widget must have exactly one response field")
+        adapter = _FormRecaptchaAdapter(page, frame, response)
+        return await recaptcha.v2.AsyncV2Solver(timeout=timeout).solve(adapter)
+
+    return await _solve_browser_captcha(url, timeout, solve_opened_form)
 
 
 @app.post("/v1/resolve/turnstile", response_model=ResolveResponse)
@@ -246,7 +301,14 @@ async def resolve_recaptcha_v2(
 
     started = time.monotonic()
     try:
-        result = await _solve_recaptcha_v2(payload.url, payload.timeout)
+        if payload.open_selector is None:
+            result = await _solve_recaptcha_v2(payload.url, payload.timeout)
+        else:
+            result = await _solve_recaptcha_v2(
+                payload.url, payload.timeout, payload.open_selector
+            )
+    except RecaptchaWidgetError as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
     except Exception as exc:
         # Avoid leaking URLs, credentials, or upstream response details.
         raise HTTPException(status_code=502, detail=f"Resolver failed: {type(exc).__name__}") from exc

@@ -65,6 +65,18 @@ The response has the same `solved`, `token`, `origin`, and `elapsed_ms` fields
 as the other endpoints. Authentication and the shared rate limit apply.
 `timeout` accepts 3-60 seconds: it limits navigation separately and is passed
 to PyPasser as its per-step timeout, not a total request deadline.
+For a checkbox inside a hidden form or popup, pass an optional `open_selector`
+in the JSON body, for example `"open_selector":"#IMAGE5"`. After navigation,
+the API clicks that selector once and waits for a visible checkbox iframe.
+Exactly one visible widget must remain; its checkbox and response field are
+scoped together so a hidden widget's token is not returned. Multiple visible
+widgets or ambiguous response fields produce a 502 error. The opener should
+only reveal the form, never submit it. Without this option, the existing
+PyPasser page flow is unchanged.
+The opened-form flow identifies challenge frames by their reCAPTCHA URL rather
+than their localized title and bounds attribute probes to avoid an unlimited
+Playwright wait. Google may still refuse the audio challenge for a browser or
+network; this is surfaced as `Resolver failed: IpBlock`, not a solved token.
 The audio flow may download its Vosk model on first use; allow outbound access
 and a writable user cache. Local installations also need
 `python -m playwright install --with-deps chromium`; Docker installs it during
